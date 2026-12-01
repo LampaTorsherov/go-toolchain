@@ -2,5 +2,6 @@ module offline-cache
 
 go 1.27
 
-require ( 
+require (
+github.com/anchore/syft v1.57.2
 )
