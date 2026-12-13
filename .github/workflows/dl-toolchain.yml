@@ -1,8 +1,6 @@
-
-name: Export Go toolchains
+name: Export Go toolchains (layered scratch image)
 
 # MANUAL ONLY.
-# No push, pull_request or schedule triggers.
 on:
   workflow_dispatch:
     inputs:
@@ -20,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 jobs:
   export:
@@ -29,14 +28,18 @@ jobs:
     env:
       START_VER: ${{ inputs.start_ver }}
       END_VER: ${{ inputs.end_ver }}
+      LAYER_TARGET_MIB: "1024"
 
     steps:
       # No checkout or Go installation required.
-
       - name: Download official Go distributions
+        id: packing
         shell: bash
         run: |
           set -Eeuo pipefail
+
+          export BUILD_CONTEXT="$RUNNER_TEMP/go-toolchains-context"
+          echo "BUILD_CONTEXT=$BUILD_CONTEXT" >> "$GITHUB_ENV"
 
           python3 - <<'PY'
           import hashlib
@@ -46,75 +49,48 @@ jobs:
           import urllib.request
           from pathlib import Path
 
-          start_raw = os.environ["START_VER"]
-          end_raw = os.environ["END_VER"]
-
           def parse_minor(value):
               match = re.fullmatch(r"1\.(\d+)", value)
-
               if not match:
-                  raise ValueError(
-                      f"Invalid Go minor version: {value}"
-                  )
-
+                  raise ValueError(f"Invalid Go minor version: {value}")
               minor = int(match.group(1))
-
               if minor < 21:
-                  raise ValueError(
-                      "Minimum supported version is 1.21"
-                  )
-
+                  raise ValueError("Minimum supported version is 1.21")
               return minor
 
-          start = parse_minor(start_raw)
-          end = parse_minor(end_raw)
+          start = parse_minor(os.environ["START_VER"])
+          end = parse_minor(os.environ["END_VER"])
 
           if start > end:
-              raise ValueError(
-                  "start_ver must not exceed end_ver"
+              raise ValueError("start_ver must not exceed end_ver")
+
+          def request(url):
+              return urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "go-toolchain-exporter"},
               )
 
-          # Official Go release metadata.
-          #
-          # include=all returns historical releases,
-          # not only the latest supported versions.
+          # Include historical releases, not just supported ones.
           url = "https://go.dev/dl/?mode=json&include=all"
-
-          request = urllib.request.Request(
-              url,
-              headers={
-                  "User-Agent": "go-toolchain-exporter"
-              }
-          )
-
-          with urllib.request.urlopen(
-              request,
-              timeout=120
-          ) as response:
+          with urllib.request.urlopen(request(url), timeout=120) as response:
               releases = json.load(response)
 
-          # Latest stable release for each Go minor.
-          # Patch numbers are compared numerically.
           selected = {}
 
+          # Select the latest complete stable patch for each minor.
           for release in releases:
               if not release.get("stable", False):
                   continue
 
               version = release.get("version", "")
-
-              match = re.fullmatch(
-                  r"go1\.(\d+)(?:\.(\d+))?",
-                  version
-              )
-
+              match = re.fullmatch(r"go1\.(\d+)(?:\.(\d+))?", version)
               if not match:
                   continue
 
               minor = int(match.group(1))
               patch = int(match.group(2) or 0)
 
-              if minor < start or minor > end:
+              if not start <= minor <= end:
                   continue
 
               files = {
@@ -122,34 +98,18 @@ jobs:
                   for item in release.get("files", [])
               }
 
-              linux_name = (
-                  f"{version}.linux-amd64.tar.gz"
-              )
+              linux = f"{version}.linux-amd64.tar.gz"
+              windows = f"{version}.windows-amd64.zip"
 
-              windows_name = (
-                  f"{version}.windows-amd64.zip"
-              )
-
-              # Both distributions must exist.
-              if (
-                  linux_name not in files
-                  or windows_name not in files
-              ):
+              if linux not in files or windows not in files:
                   continue
 
               previous = selected.get(minor)
-
-              if (
-                  previous is None
-                  or patch > previous["patch"]
-              ):
+              if previous is None or patch > previous["patch"]:
                   selected[minor] = {
                       "patch": patch,
                       "version": version,
-                      "files": [
-                          files[linux_name],
-                          files[windows_name],
-                      ],
+                      "files": [files[linux], files[windows]],
                   }
 
           missing = [
@@ -157,102 +117,66 @@ jobs:
               for minor in range(start, end + 1)
               if minor not in selected
           ]
-
           if missing:
               raise RuntimeError(
-                  "No complete stable release for: "
-                  + ", ".join(missing)
+                  "No complete stable release for: " + ", ".join(missing)
               )
 
-          out = Path("dist")
-          out.mkdir(parents=True, exist_ok=True)
+          context = Path(os.environ["BUILD_CONTEXT"])
+          out = context / "dist"
+          out.mkdir(parents=True, exist_ok=False)
+
+          limit = int(os.environ["LAYER_TARGET_MIB"]) * 1024 * 1024
+          if limit <= 0:
+              raise ValueError("LAYER_TARGET_MIB must be positive")
 
           manifest = []
           checksums = []
+          dockerfile = ["FROM scratch"]
+          total_bytes = 0
 
           for minor in range(start, end + 1):
               release = selected[minor]
               version = release["version"]
+              print(f"SELECT: {version}", flush=True)
 
-              print(
-                  f"SELECT: {version}",
-                  flush=True
-              )
+              sources = []
+              layer_bytes = 0
 
               for item in release["files"]:
                   filename = item["filename"]
                   expected = item["sha256"].lower()
                   expected_size = item.get("size")
-
-                  download_url = (
-                      f"https://go.dev/dl/{filename}"
-                  )
-
                   destination = out / filename
 
-                  print(
-                      f"DOWNLOAD: {filename}",
-                      flush=True
-                  )
-
-                  request = urllib.request.Request(
-                      download_url,
-                      headers={
-                          "User-Agent": (
-                              "go-toolchain-exporter"
-                          )
-                      }
-                  )
+                  print(f"DOWNLOAD: {filename}", flush=True)
 
                   sha256 = hashlib.sha256()
                   size = 0
+                  url = f"https://go.dev/dl/{filename}"
 
-                  # Stream to disk without loading
-                  # multi-hundred-MB archives into RAM.
-                  with urllib.request.urlopen(
-                      request,
-                      timeout=180
-                  ) as response:
-                      with destination.open("wb") as target:
-                          while True:
-                              chunk = response.read(
-                                  1024 * 1024
-                              )
+                  # Stream directly to disk, preserving original bytes.
+                  try:
+                      with urllib.request.urlopen(request(url), timeout=180) as response:
+                          with destination.open("wb") as target:
+                              while True:
+                                  chunk = response.read(1024 * 1024)
+                                  if not chunk:
+                                      break
+                                  target.write(chunk)
+                                  sha256.update(chunk)
+                                  size += len(chunk)
 
-                              if not chunk:
-                                  break
+                      actual = sha256.hexdigest()
+                      if actual != expected:
+                          raise RuntimeError(f"SHA256 mismatch: {filename}")
+                      if expected_size is not None and size != expected_size:
+                          raise RuntimeError(f"Size mismatch: {filename}")
+                  except BaseException:
+                      destination.unlink(missing_ok=True)
+                      raise
 
-                              target.write(chunk)
-                              sha256.update(chunk)
-                              size += len(chunk)
-
-                  actual = sha256.hexdigest()
-
-                  if actual != expected:
-                      destination.unlink(
-                          missing_ok=True
-                      )
-
-                      raise RuntimeError(
-                          f"SHA256 mismatch: {filename}"
-                      )
-
-                  if (
-                      expected_size is not None
-                      and size != expected_size
-                  ):
-                      destination.unlink(
-                          missing_ok=True
-                      )
-
-                      raise RuntimeError(
-                          f"Size mismatch: {filename}"
-                      )
-
-                  checksums.append(
-                      f"{actual}  {filename}"
-                  )
-
+                  checksums.append(f"{actual}  {filename}")
                   manifest.append({
                       "version": version,
                       "filename": filename,
@@ -263,36 +187,155 @@ jobs:
                       "sha256": actual,
                   })
 
-                  print(
-                      f"OK: {filename} ({size} bytes)",
-                      flush=True
+                  sources.append(f"dist/{filename}")
+                  layer_bytes += size
+                  total_bytes += size
+
+                  print(f"OK: {filename} ({size} bytes)", flush=True)
+
+              # Keep both archives of a release together, never split a file.
+              # Add a conservative allowance for tar headers and metadata.
+              if layer_bytes + 4096 * (len(sources) + 1) > limit:
+                  raise RuntimeError(
+                      f"Release {version} exceeds layer target "
+                      f"({layer_bytes / 2**20:.1f} MiB payload); "
+                      "raise LAYER_TARGET_MIB"
                   )
 
+              dockerfile.append("COPY " + json.dumps(sources + ["/export/"]))
+              print(f"LAYER: {version} ({layer_bytes / 2**20:.1f} MiB)", flush=True)
+
           (out / "SHA256SUMS").write_text(
-              "\n".join(checksums) + "\n",
-              encoding="utf-8"
+              "\n".join(checksums) + "\n", encoding="utf-8"
+          )
+          (out / "manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
           )
 
-          (out / "manifest.json").write_text(
-              json.dumps(
-                  manifest,
-                  indent=2
-              ) + "\n",
-              encoding="utf-8"
+          # One COPY per release, plus one metadata layer.
+          dockerfile.append(
+              'COPY ["dist/SHA256SUMS", "dist/manifest.json", "/export/"]'
           )
+          (context / "Dockerfile").write_text(
+              "\n".join(dockerfile) + "\n", encoding="utf-8"
+          )
+
+          layers = len(selected) + 1
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"range=1.{start}-to-1.{end}", file=output)
+              print(f"releases={len(selected)}", file=output)
+              print(f"archives={len(manifest)}", file=output)
+              print(f"layers={layers}", file=output)
+              print(f"bytes={total_bytes}", file=output)
 
           print(
-              f"DONE: {len(selected)} Go releases, "
-              f"{len(manifest)} archives",
-              flush=True
+              f"DONE: {len(selected)} releases, {len(manifest)} archives, "
+              f"{layers} layers, {total_bytes / 2**30:.2f} GiB payload",
+              flush=True,
           )
           PY
 
-      - name: Upload original Go archives
-        uses: actions/upload-artifact@v4
+          cat "$BUILD_CONTEXT/Dockerfile"
+          du -sh "$BUILD_CONTEXT"
+          df -h /
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
         with:
-          name: go-toolchains-${{ inputs.start_ver }}-to-${{ inputs.end_ver }}-amd64
-          path: dist/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+          driver: docker-container
+          cleanup: true
+
+      - name: Build and push layered scratch image
+        id: publish
+        shell: bash
+        env:
+          GO_RANGE: ${{ steps.packing.outputs.range }}
+          EXPECTED_LAYERS: ${{ steps.packing.outputs.layers }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          IMAGE="${REPO}:toolchains-${GO_RANGE}-amd64-run${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" --password-stdin
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --file "$BUILD_CONTEXT/Dockerfile" \
+            --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --provenance=false \
+            --sbom=false \
+            --push \
+            --progress=plain \
+            "$BUILD_CONTEXT"
+
+          MANIFEST="$(docker buildx imagetools inspect --raw "$IMAGE")"
+
+          if jq -e '.manifests | type == "array"' >/dev/null <<< "$MANIFEST"; then
+            DIGEST="$(jq -er '
+              [.manifests[] | select(
+                .platform.os == "linux" and .platform.architecture == "amd64"
+              )] | if length == 1 then .[0].digest
+              else error("Expected exactly one linux/amd64 manifest") end
+            ' <<< "$MANIFEST")"
+
+            MANIFEST="$(docker buildx imagetools inspect --raw "${REPO}@${DIGEST}")"
+          fi
+
+          ACTUAL_LAYERS="$(jq -er '.layers | arrays | length' <<< "$MANIFEST")"
+
+          if [ "$ACTUAL_LAYERS" -ne "$EXPECTED_LAYERS" ]; then
+            echo "ERROR: expected $EXPECTED_LAYERS layers, got $ACTUAL_LAYERS" >&2
+            exit 1
+          fi
+
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "layers=$ACTUAL_LAYERS" >> "$GITHUB_OUTPUT"
+          echo "Published $IMAGE ($ACTUAL_LAYERS data layers)"
+
+      - name: Show result in workflow summary
+        shell: bash
+        env:
+          IMAGE: ${{ steps.publish.outputs.image }}
+          LAYERS: ${{ steps.publish.outputs.layers }}
+          RELEASES: ${{ steps.packing.outputs.releases }}
+          ARCHIVES: ${{ steps.packing.outputs.archives }}
+          PAYLOAD_BYTES: ${{ steps.packing.outputs.bytes }}
+        run: |
+          set -Eeuo pipefail
+
+          {
+            echo '### Published Go toolchain transfer image'
+            echo "\`$IMAGE\`"
+            echo ''
+            echo "- Go releases: $RELEASES"
+            echo "- Original archives: $ARCHIVES"
+            echo "- Verified data layers: $LAYERS"
+            echo "- Target layer size: $LAYER_TARGET_MIB MiB"
+            echo "- Archive payload: $PAYLOAD_BYTES bytes"
+            echo '- Image platform: `linux/amd64`'
+            echo '- Original Linux and Windows distributions: `/export/`'
+            echo '- Official SHA256 and size verified before packaging'
+            echo ''
+            echo '#### Extract original archives'
+            echo '```bash'
+            echo "docker pull '$IMAGE'"
+            echo "CID=\$(docker create '$IMAGE' /bin/true)"
+            echo 'mkdir -p ./go-toolchains'
+            echo 'docker cp "$CID:/export/." ./go-toolchains/'
+            echo 'docker rm "$CID"'
+            echo '(cd ./go-toolchains && sha256sum -c SHA256SUMS)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup build context and BuildKit cache
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          rm -rf -- "$RUNNER_TEMP/go-toolchains-context"
+          docker buildx prune -af || true
+          df -h /
